@@ -182,26 +182,29 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
     const verified = await verifyWebDavUpload(fullUrl, creds, cap);
     if (!verified.ok) return c.json({ ok: false, error: verified.error }, verified.status);
   } else {
-    let overflowed = false;
+    // Stream the upload straight to R2 through a native FixedLengthStream so the
+    // file's bytes never traverse a JS transform. The size cap is already fully
+    // enforced for r2 uploads: Content-Length is required and validated above,
+    // sizeHeader is checked against `cap`, and FixedLengthStream guarantees the
+    // body matches sizeHeader exactly (a longer or shorter body errors and is
+    // mapped to 400 below). The byte-counting wrapper the WebDAV path relies on
+    // is therefore redundant here and only burns CPU proportional to file size —
+    // fatal under the Workers Free plan's 10 ms/request CPU limit.
     let written;
     try {
-      const body = limitReadableStream(rawBody, cap, undefined, () => { overflowed = true; })
-        .pipeThrough(new FixedLengthStream(sizeHeader));
+      const body = rawBody.pipeThrough(new FixedLengthStream(sizeHeader));
       written = await env.MUSIC_BUCKET.put(r2Key, body, {
         httpMetadata: { contentType },
         ...(target.policy === "overwrite" ? {} : { onlyIf: new Headers({ "If-None-Match": "*" }) }),
       });
     } catch (error) {
-      if (overflowed || error instanceof PayloadTooLargeError) {
-        return c.json({ ok: false, error: "Payload too large" }, 413);
-      }
       if (isContentLengthMismatch(error)) {
         return c.json({ ok: false, error: "Content-Length does not match request body" }, 400);
       }
       throw error;
     }
     if (written === null) return c.json(uploadConflict(source, r2Key), 409);
-    if (overflowed || (written?.size ?? 0) > cap) {
+    if ((written?.size ?? 0) > cap) {
       return c.json({ ok: false, error: "Payload too large" }, 413);
     }
   }
@@ -249,6 +252,14 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
         "SELECT id, master_id FROM song_instances WHERE storage_uri = ? AND source_type = 'original' LIMIT 1",
       ).bind(storageUri).first<{ id: string; master_id: string }>();
     if (existing) {
+      // Create the storage_objects row before the UPDATE points
+      // song_instances.storage_object_id at it (enforced FK on fresh deploys).
+      if (source === "r2") {
+        await db.prepare(
+          `INSERT INTO storage_objects (id, physical_key, suffix, content_type, size, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+        ).bind((target as R2UploadTarget).objectId, r2Key, suffix, contentType, sizeHeader || 0, now, now).run();
+      }
       await db.prepare(
         "UPDATE song_instances SET source_id = ?, storage_uri = ?, storage_object_id = ?, suffix = ?, content_type = ?, size = ?, tag_scanned = 0, missing = 0, updated_at = ? WHERE id = ?",
       ).bind(sourceId, storageUri, source === "r2" ? (target as R2UploadTarget).objectId : null, suffix, contentType, sizeHeader || 0, now, existing.id).run();
@@ -272,7 +283,8 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
 
     const instanceId = `si-upload-${crypto.randomUUID().substring(0, 12)}`;
     const masterId = `sm-upload-${crypto.randomUUID().substring(0, 12)}`;
-    await db.batch([
+    const r2ObjectId = source === "r2" ? (target as R2UploadTarget).objectId : null;
+    const stmts = [
       db.prepare(
         `INSERT INTO storage_sources (id, type, name, base_url, root_path, region, mode, enabled)
          VALUES ('r2-local', 'r2', 'R2', '', '', 'auto', 'library', 1)
@@ -280,11 +292,26 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
       ),
       db.prepare("INSERT OR IGNORE INTO artists (id, name, sort_name) VALUES ('unknown-artist', 'Unknown Artist', 'unknown artist')"),
       db.prepare("INSERT OR IGNORE INTO albums (id, name, sort_name) VALUES ('pending-uploads', 'Pending Uploads', 'pending uploads')"),
+    ];
+    // song_instances.storage_object_id is an enforced FK to storage_objects(id)
+    // on fresh Schema.sql deploys, so the object row must exist before the
+    // instance references it. registerR2Object below re-affirms this row
+    // (ON CONFLICT DO UPDATE) and creates the matching storage_entries row.
+    if (r2ObjectId) {
+      stmts.push(
+        db.prepare(
+          `INSERT INTO storage_objects (id, physical_key, suffix, content_type, size, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+        ).bind(r2ObjectId, r2Key, suffix, contentType, sizeHeader || 0, now, now),
+      );
+    }
+    stmts.push(
       db.prepare("INSERT INTO song_masters (id, album_id, artist_id, title, created_at, updated_at) VALUES (?, 'pending-uploads', 'unknown-artist', ?, ?, ?)")
         .bind(masterId, title, now, now),
       db.prepare("INSERT INTO song_instances (id, master_id, source_id, source_type, storage_uri, storage_object_id, suffix, content_type, size, tag_scanned, created_at, updated_at) VALUES (?, ?, ?, 'original', ?, ?, ?, ?, ?, 0, ?, ?)")
-        .bind(instanceId, masterId, sourceId, storageUri, source === "r2" ? (target as R2UploadTarget).objectId : null, suffix, contentType, sizeHeader || 0, now, now),
-    ]);
+        .bind(instanceId, masterId, sourceId, storageUri, r2ObjectId, suffix, contentType, sizeHeader || 0, now, now),
+    );
+    await db.batch(stmts);
     if (source === "r2") {
       await registerR2Object(db, {
         objectId: (target as R2UploadTarget).objectId,
