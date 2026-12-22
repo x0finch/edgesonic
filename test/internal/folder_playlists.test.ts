@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
+import { browseRoutes } from "../../worker/src/endpoints/storage/browse";
 import { filesRoutes } from "../../worker/src/endpoints/storage/files";
 import { compareTrackNames, folderPlaylistName, mergeFolderSongs } from "../../worker/src/utils/folderPlaylists";
 import { consumeReadableStream, installFixedLengthStream } from "../helpers/fixedLengthStream";
@@ -53,6 +54,7 @@ const bucket = {
 const app = new Hono<{ Bindings: any; Variables: any }>();
 app.use("*", async (c, next) => { c.set("user", { username: "root", level: 3, enabled: 1 }); return next(); });
 app.route("/storage", filesRoutes);
+app.route("/storage", browseRoutes);
 const ctx = { waitUntil() {}, passThroughOnException() {} } as any;
 const call = async (url: string, init: RequestInit) => {
   const response = await app.fetch(new Request(`http://test/storage/files/${url}`, init), { DB: db, MUSIC_BUCKET: bucket }, ctx);
@@ -76,6 +78,9 @@ async function main() {
   assert(mergeFolderSongs(["c", "a"], ["a", "b", "c"]).join("") === "cab", "a rearranged playlist keeps its order");
 
   console.log("uploads:");
+  const emptyRoot = await call("list?source=r2&path=music", {});
+  assert(emptyRoot.status === 200 && emptyRoot.body.files.length === 0, "an empty library lists as empty, not as an error");
+  assert((await call("list?source=r2&path=music/none", {})).status === 404, "a missing folder is still reported");
   const first = await upload("Trip/Day", "10 ten.mp3");
   assert(first.status === 200, `first song on an empty library uploads (${JSON.stringify(first.body)})`);
   const again = await upload("Trip/Day", "10 ten.mp3", "overwrite");

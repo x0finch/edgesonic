@@ -32,6 +32,8 @@ browseRoutes.get("/files/list", permissionMiddleware("download"), async (c) => {
     const parent = path
       ? await findR2EntryByPath(env.DB, path)
       : null;
+    // The upload root only gets a row with the first upload.
+    if (path === "music" && !parent) return c.json({ ok: true, source: "r2", path, dirs: [], files: [] });
     if (path && (!parent || parent.kind !== "folder")) {
       return c.json({ ok: false, error: "Folder not found" }, 404);
     }
