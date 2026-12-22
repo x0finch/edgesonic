@@ -38,6 +38,22 @@ export const ENCRYPTED_AUDIO_EXTENSIONS = new Set([
   "666c6163", "6d7033", "6f6767", "6d3461", "776176", "kgm", "kgma", "vpr",
 ]);
 
+const COMPANION_EXTENSIONS = new Set(["txt", "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp"]);
+const EXTRA_AUDIO_EXTENSIONS = new Set(["mp4", "m4b", "aif"]);
+
+/** A picked folder also holds playlists, system files and the like; keep only what belongs in a library. */
+export function isMusicFolderFile(name: string) {
+  if (name.startsWith("._")) return false; // macOS resource forks
+  const suffix = suffixOf(name);
+  return AUDIO_EXTENSIONS.has(suffix) || EXTRA_AUDIO_EXTENSIONS.has(suffix) || LYRIC_EXTENSIONS.has(suffix) ||
+    COMPANION_EXTENSIONS.has(suffix) || ENCRYPTED_AUDIO_EXTENSIONS.has(suffix);
+}
+
+export function isAudioFileName(name: string) {
+  const suffix = suffixOf(name);
+  return AUDIO_EXTENSIONS.has(suffix) || EXTRA_AUDIO_EXTENSIONS.has(suffix);
+}
+
 export function suffixOf(name: string) { return name.split(".").pop()?.toLowerCase() || ""; }
 export function stemOf(name: string) { return name.replace(/\.[^.]+$/, "").toLocaleLowerCase(); }
 export function relativeDirOf(file: UploadFileLike) {

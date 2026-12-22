@@ -45,7 +45,7 @@ import type { Context } from "hono";
 import { artistInsertStatements, parseArtistCredits, songArtistStatements } from "../../utils/artistCredits";
 import { PayloadTooLargeError, limitReadableStream } from "../../utils/streamLimit";
 import { isSafeCloneParams, limitedProxyBody, safeCloneTarget, takeCloneProxyRateLimit } from "../../utils/cloneProxySecurity";
-import { registerR2Object } from "../../utils/storageResolver";
+import { insertR2ObjectStatement, registerR2Object } from "../../utils/storageResolver";
 import { createStableObjectId, createStableObjectKey } from "../../utils/storageObjects";
 
 export const cloneRoutes = new Hono<{
@@ -1086,6 +1086,9 @@ async function registerAudioInstance(
   const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   const instanceId = `si-clone-${rand}`;
   try {
+    await insertR2ObjectStatement(db, {
+      objectId, physicalKey: r2Key, suffix: suffix || extToSuffix(filename) || "bin", contentType, size: declaredSize || size,
+    }).run();
     await db.prepare(
       `INSERT INTO song_instances
          (id, master_id, source_id, source_type, storage_uri, storage_object_id, suffix, content_type,

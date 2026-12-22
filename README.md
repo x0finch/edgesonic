@@ -42,6 +42,7 @@ EdgeSonic serves two roles simultaneously:
 
 ## Features
 
+- **Folder playlists** — upload a folder and each subfolder becomes a playlist in file-name order; upload it again to add only the new songs
 - **Multiple storage backends** — Cloudflare R2 (primary), WebDAV, S3-compatible (MinIO / AWS / Backblaze B2 / Wasabi), external Subsonic upstream, direct URL
 - **R2 presigned direct streaming** — optional SigV4 302 redirect so browsers fetch R2 objects directly, bypassing Worker bandwidth limits
 - **Browser worker pool** — distributed metadata parsing and transcoding via Web Workers; concurrency is tunable and pauses automatically during playback

@@ -37,6 +37,7 @@ function makeBucket() {
 
 function makeD1(entries: Entry[], instances: Instance[], masters: Master[]) {
   const db = {
+    async batch(statements: Array<{ run(): Promise<unknown> }>) { return Promise.all(statements.map((statement) => statement.run())); },
     prepare(sql: string) {
       const normalized = sql.trim().replace(/\s+/g, " ");
       const stmt = {

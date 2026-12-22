@@ -116,13 +116,27 @@ export async function ensureR2Folder(db: D1Database, folderPath: string, now = M
       `INSERT INTO storage_entries
          (id, source_id, parent_id, path, display_name, kind, object_id, instance_id, companion_of, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 'folder', NULL, NULL, NULL, ?, ?)
-       ON CONFLICT(source_id, path) DO NOTHING`
+       ON CONFLICT DO NOTHING`
     ).bind(id, R2_SOURCE_ID, parentId, currentPath, name, now, now).run();
     parentId = (await db.prepare(
       "SELECT id FROM storage_entries WHERE source_id = ? AND kind = 'folder' AND path = ?",
     ).bind(R2_SOURCE_ID, currentPath).first<{ id: string }>())?.id || id;
   }
   return parentId;
+}
+
+// song_instances.storage_object_id references storage_objects, while the
+// logical entry references the instance. Insert the object row first, then the
+// instance, and let registerR2Object attach the entry.
+export function insertR2ObjectStatement(
+  db: D1Database,
+  input: { objectId: string; physicalKey: string; suffix: string; contentType?: string | null; size?: number | null; now?: number },
+): D1PreparedStatement {
+  const now = input.now ?? Math.floor(Date.now() / 1000);
+  return db.prepare(
+    `INSERT INTO storage_objects (id, physical_key, suffix, content_type, size, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+  ).bind(input.objectId, input.physicalKey, normalizeSuffix(input.suffix), input.contentType ?? null, input.size ?? 0, now, now);
 }
 
 export async function registerR2Object(

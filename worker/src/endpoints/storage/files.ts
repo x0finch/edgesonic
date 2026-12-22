@@ -62,10 +62,22 @@ import {
   ensureR2Folder,
   findR2EntryByKey,
   findR2EntryByPath,
+  insertR2ObjectStatement,
   registerR2Object,
   stableR2Uri,
 } from "../../utils/storageResolver";
 import { createStableObjectId, createStableObjectKey, splitEntryPath } from "../../utils/storageObjects";
+import {
+  deleteEmptyFolderPlaylists,
+  moveSongBetweenFolderPlaylists,
+  playlistsContaining,
+  refreshPlaylistTotals,
+  renameFolderPlaylists,
+  renameSongInFolder,
+  syncFolderPlaylist,
+} from "../../utils/folderPlaylists";
+import { hasPermission } from "../../utils/permissions";
+import { pushPlaylistUpsert } from "../../utils/peerSync";
 
 filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
   const env = c.env as Env;
@@ -238,6 +250,9 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
     : "r2-local";
   const storageUri = source === "webdav" ? `webdav://${sourceId}/${r2Key}` : stableR2Uri((target as R2UploadTarget).objectId, suffix);
   const title = name.replace(/\.[^.]+$/, "");
+  const objectInsert = r2Target
+    ? [insertR2ObjectStatement(db, { objectId: r2Target.objectId, physicalKey: r2Key, suffix, contentType, size: sizeHeader || 0, now })]
+    : [];
 
   try {
     const previousEntry = source === "r2" ? (target as R2UploadTarget).previousEntry : null;
@@ -249,9 +264,9 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
         "SELECT id, master_id FROM song_instances WHERE storage_uri = ? AND source_type = 'original' LIMIT 1",
       ).bind(storageUri).first<{ id: string; master_id: string }>();
     if (existing) {
-      await db.prepare(
+      await db.batch([...objectInsert, db.prepare(
         "UPDATE song_instances SET source_id = ?, storage_uri = ?, storage_object_id = ?, suffix = ?, content_type = ?, size = ?, tag_scanned = 0, missing = 0, updated_at = ? WHERE id = ?",
-      ).bind(sourceId, storageUri, source === "r2" ? (target as R2UploadTarget).objectId : null, suffix, contentType, sizeHeader || 0, now, existing.id).run();
+      ).bind(sourceId, storageUri, source === "r2" ? (target as R2UploadTarget).objectId : null, suffix, contentType, sizeHeader || 0, now, existing.id)]);
       if (source === "r2") {
         await registerR2Object(db, {
           objectId: (target as R2UploadTarget).objectId,
@@ -278,6 +293,7 @@ filesRoutes.post("/files/upload", permissionMiddleware("upload"), async (c) => {
          VALUES ('r2-local', 'r2', 'R2', '', '', 'auto', 'library', 1)
          ON CONFLICT(id) DO NOTHING`,
       ),
+      ...objectInsert,
       db.prepare("INSERT OR IGNORE INTO artists (id, name, sort_name) VALUES ('unknown-artist', 'Unknown Artist', 'unknown artist')"),
       db.prepare("INSERT OR IGNORE INTO albums (id, name, sort_name) VALUES ('pending-uploads', 'Pending Uploads', 'pending uploads')"),
       db.prepare("INSERT INTO song_masters (id, album_id, artist_id, title, created_at, updated_at) VALUES (?, 'pending-uploads', 'unknown-artist', ?, ?, ?)")
@@ -317,24 +333,63 @@ filesRoutes.post("/files/upload-conflicts", permissionMiddleware("upload"), asyn
     return c.json({ ok: false, error: "Every file needs a name" }, 400);
   }
   try {
-    const items = await Promise.all(body.files.map(async (file) => {
+    const keys = body.files.map((file) => {
       const path = normalizeUploadPath(file.path || "");
       if (path === null || !isSafeUploadName(file.name!)) throw new Error("Invalid upload path or name");
-      const key = `music/${path ? `${path}/` : ""}${file.name}`;
-      const exists = source === "r2"
-        ? !!await findR2EntryByPath(env.DB, key)
-        : await doesUploadTargetExist(env, source, key);
+      return `music/${path ? `${path}/` : ""}${file.name}`;
+    });
+    // One query for the whole batch: a query per file would exhaust the
+    // per-request D1 limit on a large folder.
+    const sizes = new Map<string, number | null>();
+    if (source === "r2") {
+      const rows = await env.DB.prepare(
+        `SELECT e.path, o.size FROM storage_entries e LEFT JOIN storage_objects o ON o.id = e.object_id
+          WHERE e.source_id = ? AND e.path IN (SELECT value FROM json_each(?))`,
+      ).bind(R2_SOURCE_ID, JSON.stringify(keys)).all<{ path: string; size: number | null }>();
+      for (const row of rows.results) sizes.set(row.path, row.size);
+    } else if (source === "webdav") {
+      const dav = await env.DB.prepare("SELECT id FROM storage_sources WHERE type = 'webdav' AND enabled = 1 LIMIT 1")
+        .first<{ id: string }>();
+      const prefix = `webdav://${dav?.id}/`;
+      const rows = await env.DB.prepare(
+        "SELECT storage_uri, size FROM song_instances WHERE storage_uri IN (SELECT value FROM json_each(?))",
+      ).bind(JSON.stringify(keys.map((key) => prefix + key))).all<{ storage_uri: string; size: number | null }>();
+      for (const row of rows.results) sizes.set(row.storage_uri.slice(prefix.length), row.size);
+    }
+    const items = await Promise.all(body.files.map(async (file, index) => {
+      const key = keys[index];
       return {
         name: file.name,
         key,
         storageUri: source === "webdav" ? `webdav://webdav/${key}` : `r2://${key}`,
-        conflict: exists,
+        conflict: source === "r2" ? sizes.has(key) : await doesUploadTargetExist(env, source, key),
+        ...(sizes.get(key) != null ? { size: sizes.get(key)! } : {}),
       };
     }));
     return c.json({ ok: true, source, items, conflicts: items.filter((item) => item.conflict) });
   } catch (error) {
     return c.json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 502);
   }
+});
+
+// POST /storage/files/folder-playlists { source, path, create }
+// Mirrors one folder as a playlist owned by the caller. The client sends one
+// request per folder once that folder's uploads have settled.
+filesRoutes.post("/files/folder-playlists", permissionMiddleware("upload"), async (c) => {
+  const env = c.env as Env;
+  const user = c.get("user");
+  if (!(await hasPermission(env, user, "manage_playlists"))) {
+    return c.json({ ok: false, error: "Playlist management is not permitted" }, 403);
+  }
+  const body = await c.req.json<{ source?: string; path?: string; create?: boolean }>().catch(() => null);
+  const path = typeof body?.path === "string" ? normalizeUploadPath(body.path.replace(/\/+$/, "")) : null;
+  const source = body?.source || "r2";
+  if (!path || (source !== "r2" && source !== "webdav")) return c.json({ ok: false, error: "Invalid folder" }, 400);
+  const playlist = await syncFolderPlaylist(env.DB, user.username, source, `music/${path}`, body?.create !== false);
+  if (playlist && (playlist.created || playlist.added > 0)) {
+    c.executionCtx.waitUntil(pushPlaylistUpsert(env.DB, user.username, playlist.id).catch(() => {}));
+  }
+  return c.json({ ok: true, playlist });
 });
 
 async function finishAudioUpload(
@@ -630,7 +685,9 @@ async function cleanupOrphanMaster(db: D1Database, masterId: string) {
   if (others?.n) return;
   const master = await db.prepare("SELECT album_id, artist_id FROM song_masters WHERE id = ?")
     .bind(masterId).first<{ album_id: string; artist_id: string }>();
+  const playlistIds = await playlistsContaining(db, masterId);
   await db.prepare("DELETE FROM song_masters WHERE id = ?").bind(masterId).run();
+  await refreshPlaylistTotals(db, playlistIds);
   if (master) {
     await db.prepare("DELETE FROM albums WHERE id = ? AND NOT EXISTS (SELECT 1 FROM song_masters WHERE album_id = ?)")
       .bind(master.album_id, master.album_id).run();
@@ -679,6 +736,7 @@ filesRoutes.post("/files/delete", permissionMiddleware("delete"), async (c) => {
   await db.prepare("DELETE FROM storage_entries WHERE id = ?").bind(entry.id).run();
   if (entry.object_id) await db.prepare("DELETE FROM storage_objects WHERE id = ?").bind(entry.object_id).run();
   if (inst) await cleanupOrphanMaster(db, inst.master_id);
+  if (entry.parent_id) await deleteEmptyFolderPlaylists(db, [entry.parent_id]);
   return c.json({ ok: true });
 });
 
@@ -696,11 +754,11 @@ filesRoutes.post("/files/deleteFolder", permissionMiddleware("delete"), async (c
   if (!folder || folder.kind !== "folder") return c.json({ ok: false, error: "Folder not found" }, 404);
   const escapedPrefix = `${path.replace(/[\\%_]/g, (ch) => `\\${ch}`)}/%`;
   const rows = await db.prepare(
-    `SELECT e.id, e.object_id, e.instance_id, o.physical_key
+    `SELECT e.id, e.kind, e.object_id, e.instance_id, o.physical_key
        FROM storage_entries e
        LEFT JOIN storage_objects o ON o.id = e.object_id
       WHERE e.source_id = ? AND (e.path = ? OR e.path LIKE ? ESCAPE '\\')`
-  ).bind(R2_SOURCE_ID, path, escapedPrefix).all<{ id: string; object_id: string | null; instance_id: string | null; physical_key: string | null }>();
+  ).bind(R2_SOURCE_ID, path, escapedPrefix).all<{ id: string; kind: string; object_id: string | null; instance_id: string | null; physical_key: string | null }>();
   const keys = rows.results.map((row) => row.physical_key).filter((key): key is string => !!key);
   for (let i = 0; i < keys.length; i += 1000) await env.MUSIC_BUCKET.delete(keys.slice(i, i + 1000));
   const affected = new Set<string>();
@@ -714,6 +772,7 @@ filesRoutes.post("/files/deleteFolder", permissionMiddleware("delete"), async (c
     if (row.object_id) await db.prepare("DELETE FROM storage_objects WHERE id = ?").bind(row.object_id).run();
   }
   for (const masterId of affected) await cleanupOrphanMaster(db, masterId);
+  await deleteEmptyFolderPlaylists(db, rows.results.filter((row) => row.kind === "folder").map((row) => row.id));
   return c.json({ ok: true, deleted: rows.results.length });
 });
 
@@ -740,8 +799,8 @@ filesRoutes.post("/files/moveFolder", permissionMiddleware("upload"), async (c) 
   const oldPrefix = `${path}/`;
   const escapedOldPrefix = `${path.replace(/[\\%_]/g, (ch) => `\\${ch}`)}/%`;
   const rows = await db.prepare(
-    "SELECT id, path FROM storage_entries WHERE source_id = ? AND (id = ? OR path LIKE ? ESCAPE '\\') ORDER BY length(path) ASC",
-  ).bind(R2_SOURCE_ID, folder.id, escapedOldPrefix).all<{ id: string; path: string }>();
+    "SELECT id, path, kind FROM storage_entries WHERE source_id = ? AND (id = ? OR path LIKE ? ESCAPE '\\') ORDER BY length(path) ASC",
+  ).bind(R2_SOURCE_ID, folder.id, escapedOldPrefix).all<{ id: string; path: string; kind: string }>();
   const updates = rows.results.map((row) => {
     const suffix = row.path === path ? "" : row.path.slice(oldPrefix.length);
     const nextPath = suffix ? `${dest}/${suffix}` : dest;
@@ -768,6 +827,9 @@ filesRoutes.post("/files/moveFolder", permissionMiddleware("upload"), async (c) 
       "UPDATE storage_entries SET parent_id = ?, path = ?, display_name = ?, updated_at = ? WHERE id = ?",
     ).bind(parentIds.get(item.row.id) ?? item.parentId, item.nextPath, item.name, now, item.row.id).run();
   }
+  await renameFolderPlaylists(db, updates
+    .filter((item) => item.row.kind === "folder")
+    .map((item) => ({ id: item.row.id, from: item.row.path, to: item.nextPath })));
   return c.json({ ok: true, moved: updates.length });
 });
 
@@ -786,9 +848,18 @@ filesRoutes.post("/files/move", permissionMiddleware("upload"), async (c) => {
   const { parentPath } = splitEntryPath(logicalDest);
   const parentId = await ensureR2Folder(env.DB, parentPath);
   const slash = logicalDest.lastIndexOf("/");
-  await env.DB.prepare(
+  const relocate = () => env.DB.prepare(
     "UPDATE storage_entries SET parent_id = ?, path = ?, display_name = ?, updated_at = ? WHERE id = ?",
   ).bind(parentId, logicalDest, slash < 0 ? logicalDest : logicalDest.slice(slash + 1), Math.floor(Date.now() / 1000), entry.id).run();
+  const inst = entry.instance_id
+    ? await env.DB.prepare("SELECT master_id FROM song_instances WHERE id = ?").bind(entry.instance_id).first<{ master_id: string }>()
+    : null;
+  if (inst && parentId === entry.parent_id) {
+    await renameSongInFolder(env.DB, { id: parentId, path: parentPath }, relocate);
+  } else {
+    await relocate();
+    if (inst) await moveSongBetweenFolderPlaylists(env.DB, inst.master_id, entry.parent_id, { id: parentId, path: parentPath });
+  }
   return c.json({ ok: true });
 });
 
@@ -983,6 +1054,14 @@ filesRoutes.post("/files/crossCopy", permissionMiddleware("upload"), async (c) =
         channels: number | null; duration: number | null; size: number | null;
         content_type: string | null; suffix: string | null; transcode_profile: string | null;
       }>() : null;
+      if (registerInstance) await insertR2ObjectStatement(env.DB, {
+        objectId: r2Destination.objectId,
+        physicalKey: r2Destination.key,
+        suffix: sourceRow?.suffix || r2Destination.suffix,
+        contentType: sourceRow?.content_type || registerInstance.contentType,
+        size: sourceRow?.size ?? registerInstance.size,
+        now,
+      }).run();
       if (registerInstance) await env.DB.prepare(
         `INSERT INTO song_instances
            (id, master_id, source_id, source_type, parent_instance_id,

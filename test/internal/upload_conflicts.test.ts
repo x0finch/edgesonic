@@ -72,7 +72,15 @@ function makeDb(existingUri?: string, existingPath = "music/song.mp3") {
           if (compact.includes("FROM user_permissions")) return { enabled: 1, max_rph: 0 } as T;
           return null;
         },
-        async all<T = unknown>() { calls.push(compact); return { results: [] as T[], success: true, meta: {} }; },
+        async all<T = unknown>() {
+          calls.push(compact);
+          if (compact.includes("e.path IN (SELECT value FROM json_each(?))")) {
+            const keys = JSON.parse(String(statement.args[1])) as string[];
+            const results = existingUri && keys.includes(existingPath) ? [{ path: existingPath, size: 10 }] : [];
+            return { results: results as T[], success: true, meta: {} };
+          }
+          return { results: [] as T[], success: true, meta: {} };
+        },
         async run() {
           calls.push(compact);
           if (compact.startsWith("INSERT INTO song_masters")) masterInserts++;

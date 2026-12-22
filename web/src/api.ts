@@ -856,19 +856,29 @@ export function useAuth() {
     });
   }
 
-  interface UploadConflictEntry { name: string; key: string; storageUri: string; conflict: boolean }
+  interface UploadConflictEntry { name: string; key: string; storageUri: string; conflict: boolean; size?: number }
   async function checkUploadConflicts(
     source: string,
     files: Array<{ name: string; path?: string }>,
   ): Promise<{ items: UploadConflictEntry[]; conflicts: UploadConflictEntry[] }> {
-    const data = JSON.parse(await storagePost("files/upload-conflicts", { source, files })) as {
+    const data = parseServerJson<{
       ok?: boolean;
       error?: string;
       items?: UploadConflictEntry[];
       conflicts?: UploadConflictEntry[];
-    };
+    }>(await storagePost("files/upload-conflicts", { source, files }));
     if (!data.ok) throw new Error(data.error || "Upload conflict check failed");
     return { items: data.items || [], conflicts: data.conflicts || [] };
+  }
+
+  interface FolderPlaylist { id: string; name: string; songCount: number; added: number; created: boolean }
+  // Mirrors one folder as a playlist; resolves to null when it holds no songs.
+  async function syncFolderPlaylist(source: string, path: string, create: boolean): Promise<FolderPlaylist | null> {
+    const data = parseServerJson<{ ok?: boolean; error?: string; playlist?: FolderPlaylist | null }>(
+      await storagePost("files/folder-playlists", { source, path, create }),
+    );
+    if (!data.ok) throw new Error(data.error || "Playlist sync failed");
+    return data.playlist ?? null;
   }
 
   // Cross-source copy: POST /storage/files/crossCopy with JSON body.
@@ -904,11 +914,16 @@ export function useAuth() {
     activation, fetchActivationStatus, redeemActivationCode, probeGuestEnabled,
     fetchMe, getMessages, markMessageRead, dismissMessage, sendUserMessage,
     updateNickname, requestEmailChange, confirmEmailChange, changeOwnPassword, updateOwnAvatar,
-    login, guestLogin, demoLogin, completeSsoLogin, logout, refreshSsoSession, handleAuthError, authFetch, authPost, uploadFile, checkUploadConflicts, crossCopy, makeSalt, md5,
+    login, guestLogin, demoLogin, completeSsoLogin, logout, refreshSsoSession, handleAuthError, authFetch, authPost, uploadFile, checkUploadConflicts, syncFolderPlaylist, crossCopy, makeSalt, md5,
     getLoginConfig, register, requestPasswordReset, confirmPasswordReset, confirmEmailVerify,
     tagFetch, tagPost, storageFetch, storagePost, edgesonicFetch, edgesonicPost,
     readTags, writeTags, batchWriteTags, rescanSongs, submitMetadata, tidyFolder,
     signedParams, restUrl, streamUrl, coverArtUrl, downloadUrl };
+}
+
+function parseServerJson<T>(raw: string): T {
+  // A proxy or edge error page is HTML; do not leak the parser's message.
+  try { return JSON.parse(raw) as T; } catch { throw new Error("Invalid server response"); }
 }
 
 /** Extract inner XML of a tag */

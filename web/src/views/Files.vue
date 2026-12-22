@@ -7,7 +7,11 @@ import { useRoute } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { useAuth, parseXmlAttrs, formatSize } from "../api";
 import { mapConcurrent } from "../lib/concurrency";
-import { audioKindAtIndex, classifyUploadItems, ENCRYPTED_AUDIO_EXTENSIONS, isUploadIncluded, normalizeAudioOrder, suffixOf, uploadPathFor, type UploadItem } from "../lib/uploadQueue";
+import {
+  askUploadConflict, chooseUploadConflict, conversionBusy, createFolderPlaylists, uploadBusy, uploadDoneCount, uploadErr, uploadFailedNames, uploadFailedReason,
+  uploadMsg, uploadConflictModal, uploadProgressList, uploadQueue, warnBeforeUnload, type LocalUploadItem, type UploadConflictChoice,
+} from "../lib/uploadState";
+import { audioKindAtIndex, classifyUploadItems, ENCRYPTED_AUDIO_EXTENSIONS, isMusicFolderFile, isAudioFileName, isUploadIncluded, normalizeAudioOrder, suffixOf, uploadPathFor, type UploadItem } from "../lib/uploadQueue";
 import { convertEncryptedFile, LocalFileConversionError } from "../lib/localAudioConvert";
 import { ConversionMemoryLimitError, runUploadPipeline } from "../lib/uploadPipeline";
 import { compareDirectoryEntries, compareFileEntries, type FileSortDirection, type FileSortKey } from "../lib/fileSort";
@@ -22,7 +26,7 @@ import { usePlayerStore, type Track } from "../stores/player";
 import { FluentSelect } from "@lsypkg/fluent/vue";
 
 const { t } = useI18n();
-const { authFetch, storageFetch, storagePost, tagFetch, uploadFile, checkUploadConflicts, crossCopy, writeTags, batchWriteTags, tidyFolder, restUrl, hasPerm, coverArtUrl, submitMetadata } = useAuth();
+const { authFetch, storageFetch, storagePost, tagFetch, uploadFile, checkUploadConflicts, syncFolderPlaylist, crossCopy, writeTags, batchWriteTags, tidyFolder, restUrl, hasPerm, coverArtUrl, submitMetadata } = useAuth();
 const player = usePlayerStore();
 const route = useRoute();
 
@@ -49,37 +53,14 @@ const fileSortKey = ref<FileSortKey>("name");
 const fileSortDirection = ref<FileSortDirection>("asc");
 const foldersFirst = ref(true);
 
-const showUpload = ref(false);
+const showUpload = ref(route.query.upload === "1" || uploadBusy.value || !!uploadMsg.value);
 const uploadInput = ref<HTMLInputElement | null>(null);
 const syncUploadInput = ref<HTMLInputElement | null>(null);
-interface LocalConversionState {
-  sourceName: string;
-  status: "pending" | "converting" | "uploading" | "uploaded" | "skipped" | "failed";
-  progress: number;
-  cipher?: string;
-  outputName?: string;
-  error?: string;
-  errorCode?: LocalFileConversionError["code"] | "memory_limit";
-}
-type LocalUploadItem = UploadItem<File> & { conversion?: LocalConversionState };
-const uploadQueue = ref<LocalUploadItem[]>([]);
-const uploadProgressList = ref<number[]>([]); // 0-100 per file; -1 = failed, -2 = skipped
-const uploadDoneCount = ref(0);
-const uploadFailedNames = ref<string[]>([]);
-const uploadBusy = ref(false);
-const conversionBusy = ref(false);
-const uploadMsg = ref("");
-const uploadErr = ref(false);
 const includeLyrics = ref(true);
 const includeVariants = ref(true);
 const UPLOAD_CONCURRENCY = 3;
 const CONVERSION_CONCURRENCY = 2;
 const MAX_CONVERSION_BYTES = 256 * 1024 * 1024;
-type UploadConflictChoice = "skip" | "overwrite" | "rename" | "cancel";
-interface UploadConflictEntry { name: string; key: string }
-const uploadConflictModal = ref<{ files: UploadConflictEntry[] } | null>(null);
-let uploadConflictResolver: ((choice: UploadConflictChoice) => void) | null = null;
-let uploadConflictPromise: Promise<UploadConflictChoice> | null = null;
 
 interface CrossCopyItem { file: FileEntry; status: "pending" | "copying" | "done" | "failed"; error?: string; }
 const crossCopyModal = ref<{ files: FileEntry[] } | null>(null);
@@ -307,41 +288,79 @@ function isEncryptedUploadIncluded(item: LocalUploadItem) {
     (encryptedUploadKind(item) !== "variant" || includeVariants.value);
 }
 
-function uploadObjectKey(file: File, item: LocalUploadItem) {
-  const targetPath = (uploadPathFor(path.value, item) || "").replace(/^music\/?/, "").replace(/\/+$/, "");
+function uploadObjectKey(file: File, item: LocalUploadItem, basePath: string) {
+  const targetPath = (uploadPathFor(basePath, item) || "").replace(/^music\/?/, "").replace(/\/+$/, "");
   return `music/${targetPath ? `${targetPath}/` : ""}${file.name}`;
-}
-
-function askUploadConflict(files: UploadConflictEntry[]): Promise<UploadConflictChoice> {
-  if (uploadConflictPromise) {
-    const known = new Set(uploadConflictModal.value?.files.map((file) => file.key) || []);
-    uploadConflictModal.value?.files.push(...files.filter((file) => !known.has(file.key)));
-    return uploadConflictPromise;
-  }
-  uploadConflictModal.value = { files: [...files] };
-  uploadConflictPromise = new Promise<UploadConflictChoice>((resolve) => { uploadConflictResolver = resolve; });
-  return uploadConflictPromise;
-}
-
-function chooseUploadConflict(choice: UploadConflictChoice) {
-  const resolve = uploadConflictResolver;
-  uploadConflictResolver = null;
-  uploadConflictPromise = null;
-  uploadConflictModal.value = null;
-  resolve?.(choice);
 }
 
 function onUploadFile(e: Event) {
   const target = e.target as HTMLInputElement;
-  if (!target.files?.length) return;
+  if (!target.files?.length || uploadBusy.value) return;
+  const folderPick = target === syncUploadInput.value;
   uploadErr.value = false;
   uploadMsg.value = "";
-  uploadQueue.value = normalizeAudioOrder(classifyUploadItems(Array.from(target.files)).map((item) => (
+  const picked = Array.from(target.files).filter((file) => !folderPick || isMusicFolderFile(file.name));
+  uploadQueue.value = normalizeAudioOrder(classifyUploadItems(picked).map((item) => (
     item.kind === "encrypted"
       ? { ...item, selected: true, conversion: { sourceName: item.file.name, status: "pending", progress: 0 } }
       : item
   )));
   uploadProgressList.value = uploadQueue.value.map(() => 0);
+  if (!folderPick) return;
+  // Clear the input so picking the same folder again fires a change event.
+  target.value = "";
+  if (picked.some((file) => isAudioFileName(file.name) || ENCRYPTED_AUDIO_EXTENSIONS.has(suffixOf(file.name)))) {
+    void doUpload();
+  } else {
+    uploadQueue.value = [];
+    uploadErr.value = true;
+    uploadMsg.value = t("files.folderNoMusic");
+  }
+}
+
+function uploadErrorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/network ?error|failed to fetch|^load failed/i.test(message)) return t("files.networkError");
+  if (message === "Invalid server response" || /^Upload failed: \d+$/.test(message)) return t("files.serverError");
+  return message;
+}
+
+// Picking the folder that is already open means "add to it", not "nest a copy
+// inside it" - provided it is empty or its files are already here. Otherwise a same-named
+// subfolder (a self-titled album) is what the user wants.
+async function resolveBatchPath(source: string, current: string, items: LocalUploadItem[]): Promise<string> {
+  const slash = current.lastIndexOf("/");
+  const root = items.find((item) => item.relativeDir)?.relativeDir.split("/")[0];
+  if (slash < 0 || !root || current.slice(slash + 1) !== root) return current;
+  const parent = current.slice(0, slash);
+  if (current === path.value && !loading.value && dirs.value.length + files.value.length === 0) return parent;
+  const existing = await checkUploadConflicts(source, items.map((item) => ({ name: item.file.name, path: uploadPathFor(parent, item) })));
+  return existing.conflicts.length > 0 ? parent : current;
+}
+
+// Refresh the playlists of every folder this batch touched. Folder uploads
+// create missing playlists; single files only join one that already exists.
+async function syncPlaylistsFor(items: LocalUploadItem[], source: string, basePath: string, createMissing: boolean) {
+  const folders = new Map<string, boolean>();
+  for (const item of items) {
+    const isMusic = item.kind === "audio" || item.kind === "variant" || item.conversion?.status === "uploaded" || item.conversion?.status === "skipped";
+    const folder = (uploadPathFor(basePath, item) || "").replace(/^music(\/|$)/, "");
+    if (!isMusic || !folder) continue;
+    folders.set(folder, folders.get(folder) || (!!item.relativeDir && createMissing));
+  }
+  const names: string[] = [];
+  let unchanged = 0;
+  let error = "";
+  for (const [folder, create] of folders) {
+    try {
+      const playlist = await syncFolderPlaylist(source, folder, create);
+      if (playlist?.created || playlist?.added) names.push(playlist.name);
+      else if (playlist) unchanged++;
+    } catch (e) {
+      error = uploadErrorText(e);
+    }
+  }
+  return { names, unchanged, error };
 }
 
 async function doUpload() {
@@ -354,6 +373,12 @@ async function doUpload() {
   uploadErr.value = false;
   uploadDoneCount.value = 0;
   uploadFailedNames.value = [];
+  uploadFailedReason.value = "";
+  // Navigation stays possible during an upload; pin the destination.
+  const batchSource = uploadTarget.value;
+  let batchPath = path.value;
+  const batchCreatesPlaylists = createFolderPlaylists.value;
+  window.addEventListener("beforeunload", warnBeforeUnload);
   uploadProgressList.value = uploadQueue.value.map(() => 0);
   const total = ready.length + encrypted.length;
   let resetQueue = true;
@@ -364,13 +389,31 @@ async function doUpload() {
   // background metadata pool for the duration so it doesn't compete for
   // bandwidth.
   try {
+    if (ready.length > 0) batchPath = await resolveBatchPath(batchSource, batchPath, ready);
     const knownConflicts = ready.length > 0
-      ? await checkUploadConflicts(uploadTarget.value, ready.map((item) => ({
+      ? await checkUploadConflicts(batchSource, ready.map((item) => ({
         name: item.file.name,
-        path: uploadPathFor(path.value, item),
+        path: uploadPathFor(batchPath, item),
       })))
       : { items: [], conflicts: [] };
     let readyToUpload = ready;
+    // Uploading a folder again should only add what is new: files already
+    // stored with the same path and size need no decision.
+    const localSizes = new Map(ready.filter((item) => item.relativeDir)
+      .map((item) => [uploadObjectKey(item.file, item, batchPath), item.file.size]));
+    const unchanged = new Set(knownConflicts.conflicts
+      .filter((entry) => entry.size !== undefined && entry.size === localSizes.get(entry.key))
+      .map((entry) => entry.key));
+    const skipKeys = (keys: Set<string>) => {
+      readyToUpload = readyToUpload.filter((item) => {
+        if (!keys.has(uploadObjectKey(item.file, item, batchPath))) return true;
+        uploadProgressList.value[uploadQueue.value.indexOf(item)] = -2;
+        uploadSkippedCount++;
+        return false;
+      });
+    };
+    skipKeys(unchanged);
+    knownConflicts.conflicts = knownConflicts.conflicts.filter((entry) => !unchanged.has(entry.key));
     if (knownConflicts.conflicts.length > 0) {
       conflictChoice = await askUploadConflict(knownConflicts.conflicts);
       if (conflictChoice === "cancel") {
@@ -379,13 +422,7 @@ async function doUpload() {
         return;
       }
       if (conflictChoice === "skip") {
-        const conflictKeys = new Set(knownConflicts.conflicts.map((entry) => entry.key));
-        readyToUpload = ready.filter((item) => {
-          if (!conflictKeys.has(uploadObjectKey(item.file, item))) return true;
-          uploadProgressList.value[uploadQueue.value.indexOf(item)] = -2;
-          uploadSkippedCount++;
-          return false;
-        });
+        skipKeys(new Set(knownConflicts.conflicts.map((entry) => entry.key)));
       }
     }
 
@@ -396,7 +433,7 @@ async function doUpload() {
         return null;
       }
       if (conflictChoice === "overwrite" || conflictChoice === "rename") return conflictChoice;
-      const checked = await checkUploadConflicts(uploadTarget.value, [{ name: file.name, path: uploadPathFor(path.value, item) }]);
+      const checked = await checkUploadConflicts(batchSource, [{ name: file.name, path: uploadPathFor(batchPath, item) }]);
       if (checked.conflicts.length === 0) return "error";
       if (conflictChoice === null) conflictChoice = await askUploadConflict(checked.conflicts);
       if (conflictChoice === "cancel") uploadCancelled = true;
@@ -411,7 +448,7 @@ async function doUpload() {
     const uploadOne = async (item: LocalUploadItem, index: number, file: File, kind: UploadItem["kind"], policy: "error" | "overwrite" | "rename"): Promise<boolean> => {
       uploadMsg.value = t("files.uploadingFile", { current: uploadDoneCount.value + uploadFailedNames.value.length + uploadSkippedCount + 1, total });
       try {
-        const raw = await uploadFile(file, uploadTarget.value, uploadPathFor(path.value, item), {
+        const raw = await uploadFile(file, batchSource, uploadPathFor(batchPath, item), {
           profiles: kind === "audio" || kind === "variant" ? preTranscodeProfiles.value : undefined,
           conflict: policy,
           onProgress: (loaded, size) => {
@@ -428,7 +465,10 @@ async function doUpload() {
             const resp = JSON.parse(raw) as { id?: string };
             if (resp.id) {
               const tags = await extractMetadata(file);
-              await submitMetadata(resp.id, tags as Record<string, string | number>);
+              // An untagged file still has a duration worth keeping; the
+              // server only accepts it alongside a title.
+              const named = tags.duration && !tags.title ? { ...tags, title: file.name.replace(/\.[^.]+$/, "") } : tags;
+              await submitMetadata(resp.id, named as Record<string, string | number>);
             }
           } catch (parseErr) {
             console.error(`[upload] metadata parse/submit failed for ${file.name}:`, parseErr);
@@ -442,7 +482,8 @@ async function doUpload() {
         uploadFailedNames.value.push(file.name);
         // Surface the backend's error message (e.g. demo upload cap, R2
         // storage limit) so the user knows why this specific file failed.
-        const reason = e instanceof Error ? e.message : String(e);
+        const reason = uploadErrorText(e);
+        uploadFailedReason.value ||= reason;
         showToast(`${t("files.uploadFailed")}: ${reason}`, "error");
         return false;
       }
@@ -497,28 +538,42 @@ async function doUpload() {
       },
     });
     conversionBusy.value = false;
-    if (uploadFailedNames.value.length === 0 && uploadSkippedCount === 0) {
-      showToast(t("files.uploadDone", { n: total }));
-      uploadMsg.value = "";
-    } else {
-      uploadMsg.value = t("files.uploadResult", { done: uploadDoneCount.value, skipped: uploadSkippedCount, failed: uploadFailedNames.value.length });
-      uploadErr.value = uploadFailedNames.value.length > 0;
-      showToast(uploadMsg.value, uploadErr.value ? "error" : "success");
+    const playlists = await syncPlaylistsFor([...ready, ...encrypted], batchSource, batchPath, batchCreatesPlaylists);
+    const failed = uploadFailedNames.value.length;
+    const summary = [failed === 0 && uploadSkippedCount === 0
+      ? t("files.uploadDone", { n: total })
+      : failed === 0 && uploadDoneCount.value === 0 ? t("files.uploadNothingNew", { n: uploadSkippedCount })
+      : t("files.uploadResult", { done: uploadDoneCount.value, skipped: uploadSkippedCount, failed })];
+    if (failed > 0) {
+      const names = uploadFailedNames.value.slice(0, 5).join(t("files.listSeparator")) + (failed > 5 ? "…" : "");
+      summary.push(t("files.uploadFailedFiles", { names }));
+      if (uploadFailedReason.value) summary.push(t("files.uploadFailedReason", { reason: uploadFailedReason.value }));
     }
+    if (playlists.names.length > 0) {
+      summary.push(t("files.folderPlaylistsReady", {
+        n: playlists.names.length,
+        names: playlists.names.slice(0, 5).join(t("files.listSeparator")) + (playlists.names.length > 5 ? "…" : ""),
+      }));
+    }
+    if (playlists.names.length === 0 && playlists.unchanged > 0) summary.push(t("files.folderPlaylistsCurrent", { n: playlists.unchanged }));
+    if (playlists.error) summary.push(t("files.folderPlaylistsFailed", { reason: playlists.error }));
+    uploadMsg.value = summary.join(" ");
+    uploadErr.value = failed > 0 || !!playlists.error;
+    showToast(summary[0], uploadErr.value ? "error" : "success");
     loadDir();
   } catch (error) {
     resetQueue = false;
     uploadErr.value = true;
-    uploadMsg.value = `${t("files.uploadConflict.checkFailed")}: ${error instanceof Error ? error.message : String(error)}`;
+    uploadMsg.value = `${t("files.uploadConflict.checkFailed")}: ${uploadErrorText(error)}`;
     showToast(uploadMsg.value, "error");
   } finally {
+    window.removeEventListener("beforeunload", warnBeforeUnload);
     uploadBusy.value = false;
     conversionBusy.value = false;
     if (resetQueue) {
       uploadQueue.value = [];
       uploadProgressList.value = [];
       if (uploadInput.value) uploadInput.value.value = "";
-      if (syncUploadInput.value) syncUploadInput.value.value = "";
     }
   }
 }
@@ -1510,7 +1565,6 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  chooseUploadConflict("cancel");
   cancelLongPress();
   closeContextMenu();
 });
@@ -1554,8 +1608,19 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="showUpload && canUpload" class="card upload-panel">
-      <div class="card-header"><span class="card-title">{{ t("files.uploadFile") }}</span></div>
-      <div class="form-row">
+      <div class="card-header"><span class="card-title">{{ t("files.uploadMusic") }}</span></div>
+      <div class="sync-upload-row">
+        <input ref="syncUploadInput" type="file" multiple webkitdirectory class="sync-upload-input" tabindex="-1" aria-hidden="true" @change="onUploadFile" />
+        <button type="button" class="btn-primary" :disabled="uploadBusy" @click="syncUploadInput?.click()">{{ uploadBusy ? t("files.uploading") : t("files.syncUpload") }}</button>
+        <span class="upload-options-hint">{{ t("files.syncUploadHint") }}</span>
+      </div>
+      <div class="upload-options-row">
+        <FluentSwitch :aria-label="t('files.folderPlaylists')" v-model="createFolderPlaylists" />
+        <span class="upload-options-label">{{ t("files.folderPlaylists") }}</span>
+        <span class="upload-options-hint">{{ t("files.folderPlaylistsHint") }}</span>
+      </div>
+      <p v-if="uploadMsg" role="status" :class="['upload-msg', { error: uploadErr }]">{{ uploadMsg }}</p>
+      <div class="form-row upload-files-row">
         <div class="form-group" style="flex:1">
           <label class="form-label">{{ t("files.target") }}</label>
           <div class="upload-dest">{{ sourceLabel(currentSource) }} : /{{ path }}</div>
@@ -1567,14 +1632,9 @@ onBeforeUnmount(() => {
             <FluentSelect v-if="canSelectAllFiles" :model-value="uploadAcceptMode" class="form-input upload-type-select" :aria-label="t('files.fileTypeFilter')" :options="[{ value: 'music', label: t('files.fileTypeMusic') }, { value: 'all', label: t('files.fileTypeAll') }]" @update:model-value="uploadAcceptMode = $event as 'music' | 'all'" />
           </div>
         </div>
-        <button class="btn-primary" :disabled="(!activeUploadItems.length && !uploadQueue.some(isEncryptedUploadIncluded)) || uploadBusy" @click="doUpload">
+        <button class="btn-secondary" :disabled="(!activeUploadItems.length && !uploadQueue.some(isEncryptedUploadIncluded)) || uploadBusy" @click="doUpload">
           {{ conversionBusy ? t("files.localConvert.converting") : uploadBusy ? t("files.uploading") : t("files.uploadBtn") }}
         </button>
-      </div>
-      <div class="sync-upload-row">
-        <input ref="syncUploadInput" type="file" multiple webkitdirectory :accept="uploadAccept" class="sync-upload-input" @change="onUploadFile" />
-        <button type="button" class="btn-secondary" :disabled="uploadBusy" @click="syncUploadInput?.click()">{{ t("files.syncUpload") }}</button>
-        <span class="upload-options-hint">{{ t("files.syncUploadHint") }}</span>
       </div>
       <div class="upload-options-row">
         <FluentSwitch :aria-label="t('files.parseMetadata')" v-model="uploadParseMetadata" :title="t('files.parseMetadataHint')" />
@@ -1614,7 +1674,7 @@ onBeforeUnmount(() => {
           <span class="upload-queue-file">
             <span class="upload-queue-name">
               <template v-if="item.conversion?.outputName">{{ item.conversion.sourceName }} → {{ item.conversion.outputName }}</template>
-              <template v-else>{{ item.file.name }}</template>
+              <template v-else>{{ item.relativeDir ? `${item.relativeDir}/` : "" }}{{ item.file.name }}</template>
             </span>
             <span v-if="item.conversion?.status === 'failed'" class="upload-conversion-error">{{ item.conversion.error }}</span>
           </span>
@@ -1638,9 +1698,7 @@ onBeforeUnmount(() => {
             <template v-else>{{ (uploadProgressList[i] ?? 0) + '%' }}</template>
           </span>
         </div>
-        <div v-if="uploadBusy || conversionBusy" class="upload-queue-overall">{{ uploadMsg }}</div>
       </div>
-      <p v-if="uploadMsg && !uploadBusy" :class="['upload-msg', { error: uploadErr }]">{{ uploadMsg }}</p>
       <div class="corner corner-tl"></div>
       <div class="corner corner-br"></div>
     </div>
@@ -2231,6 +2289,7 @@ onBeforeUnmount(() => {
 }
 
 .upload-panel { margin-bottom: 1.25rem; }
+.upload-files-row { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--color-border-subtle); }
 .upload-file-row { display: flex; gap: 0.5rem; align-items: center; }
 .upload-file-row .form-input { flex: 1; min-width: 0; }
 .upload-type-select { width: auto; flex: 0 0 auto; }
@@ -2309,7 +2368,6 @@ onBeforeUnmount(() => {
 .upload-queue-fill { height: 100%; background: var(--color-accent-primary); transition: width 0.2s; }
 .upload-queue-fill.fill-error { background: var(--color-status-error); }
 .upload-queue-pct { width: 3em; text-align: right; flex-shrink: 0; color: var(--color-text-muted); font-size: var(--fs-xs); }
-.upload-queue-overall { margin-top: 0.4rem; font-size: var(--fs-sm); color: var(--color-text-muted); }
 
 /* Cross-source copy batch selection + queue */
 .cross-select-box { flex-shrink: 0; margin-right: 0.4rem; cursor: pointer; accent-color: var(--color-accent-primary); }

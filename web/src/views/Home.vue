@@ -232,7 +232,7 @@ onBeforeUnmount(() => {
       <FluentButton
         v-if="canAdd || canSources"
         tone="primary"
-        @click="go(canAdd ? '/files' : '/sources')"
+        @click="go(canAdd ? '/files?upload=1' : '/sources')"
         ><Icon :name="canAdd ? 'upload' : 'tools'" />{{
           canAdd ? msg("addMusic") : msg("manageSources")
         }}</FluentButton
